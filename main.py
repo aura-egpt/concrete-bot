@@ -1,0 +1,376 @@
+import asyncio
+import base64
+import io
+import os
+import re
+
+import aiohttp
+from aiohttp import web
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+from aiogram import Bot, Dispatcher, F, html
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
+
+TOKEN = os.getenv("BOT_TOKEN")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = "gemini-2.5-flash"
+GOST_DIR = "gost"
+
+if not TOKEN:
+    raise ValueError("Не задана переменная окружения BOT_TOKEN")
+
+dp = Dispatcher()
+
+
+class CState(StatesGroup):
+    u, s, d = State(), State(), State()
+
+
+class TLog(StatesGroup):
+    choosing_name, active = State(), State()
+
+
+mkb = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="📊 Подсчет градуировки")],
+        [KeyboardButton(text="🌡 Температурный журнал")],
+    ],
+    resize_keyboard=True,
+)
+
+
+def search_gost_context(question: str, max_chars: int = 30000) -> str:
+    """Ищет наиболее релевантные фрагменты по всем .txt файлам в папке gost/."""
+    search_dir = GOST_DIR if os.path.isdir(GOST_DIR) else "."
+    files = [
+        f for f in sorted(os.listdir(search_dir))
+        if f.endswith(".txt") and f != "requirements.txt"
+    ]
+    if not files:
+        return ""
+
+    # Извлекаем номера стандартов (например, 22690, 70.13330) и слова длиннее 3 букв
+    numbers = re.findall(r"\d{3,}(?:\.\d+)?", question)
+    words = [w for w in re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]+", question.lower()) if len(w) > 3]
+
+    # Если в вопросе указан номер ГОСТ/СП — в приоритете файлы с этим номером в названии
+    prioritized = [f for f in files if any(num in f for num in numbers)]
+    target_files = prioritized if prioritized else files
+
+    scored_chunks = []
+    for filename in target_files:
+        filepath = os.path.join(search_dir, filename)
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except Exception:
+            continue
+
+        # Разбиваем текст на блоки по ~1500 символов с небольшим перекрытием
+        step = 1300
+        chunk_size = 1500
+        for i in range(0, len(text), step):
+            chunk = text[i : i + chunk_size]
+            chunk_lower = chunk.lower()
+            score = sum(chunk_lower.count(w) for w in words)
+            if score > 0:
+                scored_chunks.append((score, filename, chunk))
+
+    # Сортируем по релевантности и набираем до max_chars
+    scored_chunks.sort(key=lambda x: x[0], reverse=True)
+    result = []
+    total_len = 0
+    for _, fname, chunk in scored_chunks:
+        block = f"--- Источник: {fname} ---\n{chunk}\n"
+        if total_len + len(block) > max_chars:
+            break
+        result.append(block)
+        total_len += len(block)
+
+    return "\n".join(result)
+
+
+async def call_gemini(prompt: str, image_bytes: bytes | None = None) -> str:
+    if not GEMINI_KEY:
+        return "⚠️ Не задана переменная окружения GEMINI_API_KEY."
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
+    )
+
+    parts = [{"text": prompt}]
+    if image_bytes:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": base64.b64encode(image_bytes).decode("utf-8"),
+                }
+            }
+        )
+
+    payload = {"contents": [{"parts": parts}]}
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, timeout=45) as resp:
+                data = await resp.json()
+                if resp.status != 200:
+                    err_msg = data.get("error", {}).get("message", str(data))
+                    return f"⚠️ Ошибка API ({resp.status}): {err_msg}"
+
+                candidates = data.get("candidates", [])
+                if not candidates:
+                    return "⚠️ Модель не вернула ответ."
+
+                res_parts = candidates[0].get("content", {}).get("parts", [])
+                if not res_parts:
+                    return "⚠️ Пустой ответ от модели."
+
+                return res_parts[0].get("text", "⚠️ Текст ответа отсутствует.")
+    except Exception as e:
+        return f"⚠️ Ошибка сети при обращении к ИИ: {e}"
+
+
+# --- СТАРТ ---
+@dp.message(CommandStart())
+async def cmd_start(m: Message, state: FSMContext):
+    await state.set_state(None)
+    await m.answer(
+        f"Привет, {html.bold(m.from_user.full_name)}!\n"
+        "Я — ваш инженерный помощник по бетону.\n\n"
+        "💡 Задайте вопрос по ГОСТу через <code>!</code>\n"
+        "Например: <code>!ГОСТ 22690 сколько кубиков нужно для градуировочной зависимости?</code>",
+        reply_markup=mkb,
+    )
+
+
+# --- ИНЖЕНЕРНЫЙ ЭКСПЕРТ ПО ГОСТ ---
+@dp.message(F.text.startswith("!"))
+async def expert_mode(m: Message):
+    question = m.text[1:].strip()
+    if not question:
+        await m.answer("Напишите вопрос сразу после знака `!`.")
+        return
+
+    msg = await m.answer("🧠 Ищу по базе ГОСТов и формирую ответ...")
+    gost_text = search_gost_context(question)
+
+    if not gost_text:
+        await msg.edit_text(
+            "⚠️ По этим ключевым словам ничего не найдено в базе ГОСТов. "
+            "Попробуйте указать номер ГОСТа или другие термины."
+        )
+        return
+
+    prompt = (
+        "Ты — опытный инженер-технолог бетонного производства и строительной лаборатории. "
+        "Опирайся на приведенные ниже выдержки из нормативных документов. "
+        "Не копируй текст целиком — дай четкий, структурированный и практический инженерный ответ "
+        "с указанием, из какого документа взята информация. "
+        "Если точного ответа в выдержках нет, прямо укажи это.\n\n"
+        f"ВЫДЕРЖКИ ИЗ НОРМАТИВОВ:\n{gost_text}\n\n"
+        f"ВОПРОС ПОЛЬЗОВАТЕЛЯ:\n{question}"
+    )
+
+    answer = await call_gemini(prompt)
+    safe_answer = html.quote(answer)[:3900]
+    await msg.edit_text(f"💡 <b>Ответ инженера:</b>\n\n{safe_answer}")
+
+
+# --- ТЕМПЕРАТУРНЫЙ ЖУРНАЛ ---
+async def update_tlog_and_draw(
+    matches, state: FSMContext, m: Message, msg_to_edit: Message | None = None
+):
+    data = await state.get_data()
+    current_struct = data.get("tlog_current")
+    histories = data.get("tlog_histories", {})
+    history = histories.get(current_struct, [])
+
+    current_m = {}
+    warnings = []
+    for s, t in matches:
+        val = float(t.replace(",", "."))
+        current_m[s] = val
+        if val > 85:
+            warnings.append(f"🔥 Датчик {s}: {val}°C")
+        elif val < 5:
+            warnings.append(f"❄️ Датчик {s}: {val}°C")
+
+    history.append(current_m)
+    histories[current_struct] = history
+    await state.update_data(tlog_histories=histories)
+
+    y1, y2, y3 = [], [], []
+    for meas in history:
+        v1 = [v for k, v in meas.items() if str(k).endswith(".1")]
+        v2 = [v for k, v in meas.items() if str(k).endswith(".2")]
+        v3 = [v for k, v in meas.items() if str(k).endswith(".3")]
+        y1.append(np.mean(v1) if v1 else np.nan)
+        y2.append(np.mean(v2) if v2 else np.nan)
+        y3.append(np.mean(v3) if v3 else np.nan)
+
+    x = np.arange(1, len(history) + 1)
+    plt.figure(figsize=(10, 6))
+    plt.plot(x, y1, label="Верх", color="green", marker="v", linewidth=2)
+    plt.plot(x, y2, label="Середина", color="red", marker="o", linewidth=2)
+    plt.plot(x, y3, label="Низ", color="blue", marker="^", linewidth=2)
+    plt.axhline(y=85, color="darkred", linestyle="--")
+    plt.axhline(y=5, color="darkblue", linestyle="--")
+    plt.grid(True, linestyle=":")
+    plt.xticks(x)
+    plt.legend()
+    plt.tight_layout()
+
+    bf = io.BytesIO()
+    plt.savefig(bf, format="png")
+    bf.seek(0)
+    plt.close()
+
+    txt = f"📊 <b>{html.quote(str(current_struct))}</b> (Замер №{len(history)})\n" + (
+        "\n".join(warnings) if warnings else ""
+    )
+    if msg_to_edit:
+        await msg_to_edit.delete()
+    await m.answer_photo(
+        photo=BufferedInputFile(bf.read(), filename="t.png"), caption=txt
+    )
+
+
+@dp.message(F.text == "🌡 Температурный журнал")
+async def start_tlog(m: Message, state: FSMContext):
+    await state.set_state(TLog.choosing_name)
+    await m.answer(
+        "Введите название конструкции:",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Отмена")]], resize_keyboard=True
+        ),
+    )
+
+
+@dp.message(TLog.choosing_name, F.text)
+async def process_tlog_name(m: Message, state: FSMContext):
+    if m.text == "Отмена":
+        await state.set_state(None)
+        return await m.answer("Главное меню", reply_markup=mkb)
+
+    data = await state.get_data()
+    h = data.get("tlog_histories", {})
+    if m.text not in h:
+        h[m.text] = []
+    await state.update_data(tlog_histories=h, tlog_current=m.text)
+    await state.set_state(TLog.active)
+
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🔙 К выбору"), KeyboardButton(text="❌ Закрыть")],
+            [KeyboardButton(text="Главное меню")],
+        ],
+        resize_keyboard=True,
+    )
+    await m.answer(
+        f"✅ Выбрана конструкция: <b>{html.quote(m.text)}</b>\n"
+        "Отправляйте замеры текстом (например: <code>1.1 34,7</code>) или фото.",
+        reply_markup=kb,
+    )
+
+
+@dp.message(TLog.active, F.text)
+async def proc_text(m: Message, state: FSMContext):
+    if m.text == "Главное меню":
+        await state.set_state(None)
+        return await m.answer("Главное меню", reply_markup=mkb)
+    if m.text == "🔙 К выбору":
+        return await start_tlog(m, state)
+    if m.text == "❌ Закрыть":
+        data = await state.get_data()
+        h = data.get("tlog_histories", {})
+        current = data.get("tlog_current")
+        if current in h:
+            del h[current]
+        await state.update_data(tlog_histories=h)
+        await state.set_state(None)
+        return await m.answer("Журнал закрыт.", reply_markup=mkb)
+
+    matches = re.findall(r"(\d+\.\d+)[\s:\-_,\.]+(\d+[\.,]\d+|\d+)", m.text)
+    if not matches:
+        return await m.answer("⚠️ Формат: <code>1.1 34,7</code>")
+    await update_tlog_and_draw(matches, state, m)
+
+
+@dp.message(TLog.active, F.photo)
+async def proc_photo(m: Message, bot: Bot, state: FSMContext):
+    msg = await m.answer("🤖 Распознаю показания с фото...")
+    bts = io.BytesIO()
+    file_info = await bot.get_file(m.photo[-1].file_id)
+    await bot.download_file(file_info.file_path, bts)
+
+    txt = await call_gemini(
+        "Выпиши номера датчиков и температуру строго в формате: Датчик Значение (например: 1.1 34.5)",
+        image_bytes=bts.getvalue(),
+    )
+    matches = re.findall(r"(\d+\.\d+)[\s:\-_,\.]+(\d+[\.,]\d+|\d+)", txt)
+    if not matches:
+        await msg.edit_text(f"❌ Не удалось распознать данные.\nОтвет ИИ: {html.quote(txt)}")
+        return
+    await update_tlog_and_draw(matches, state, m, msg_to_edit=msg)
+
+
+# --- КАЛЬКУЛЯТОР ---
+@dp.message(Command("calc"))
+@dp.message(F.text == "📊 Подсчет градуировки")
+async def c_cl(m: Message, state: FSMContext):
+    await state.set_state(CState.u)
+    await m.answer(
+        "Выберите единицы измерения:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="МПа", callback_data="u_mpa")],
+                [InlineKeyboardButton(text="кН", callback_data="u_kn")],
+            ]
+        ),
+    )
+
+
+# --- МИНИ-СЕРВЕР ДЛЯ RENDER ---
+async def health_check(request):
+    return web.Response(text="Bot is running")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def main():
+    await start_web_server()
+    bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await bot.delete_webhook(drop_pending_updates=True)
+    print("🚀 Бот запущен!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
