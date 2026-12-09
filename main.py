@@ -28,7 +28,7 @@ from aiogram.types import (
 
 TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GOST_DIR = "gost"
 
 if not TOKEN:
