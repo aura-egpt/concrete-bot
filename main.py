@@ -49,6 +49,7 @@ mkb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Подсчет градуировки")],
         [KeyboardButton(text="🌡 Температурный журнал")],
+        [KeyboardButton(text="✅ Приёмка бетона")],
     ],
     resize_keyboard=True,
 )
@@ -331,6 +332,147 @@ async def proc_photo(m: Message, bot: Bot, state: FSMContext):
         return
     await update_tlog_and_draw(matches, state, m, msg_to_edit=msg)
 
+
+# --- ПРИЁМКА БЕТОНА (ГОДЕН / НЕ ГОДЕН) ---
+from decimal import Decimal, ROUND_HALF_UP
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+
+class CheckState(StatesGroup):
+    ordinary = State()
+    sub = State()
+    otb = State()
+
+SLUMP_NORMS = {
+    "П1": (1.0, 4.0),
+    "П2": (5.0, 9.0),
+    "П3": (10.0, 15.0),
+    "П4": (16.0, 20.0),
+    "П5": (21.0, 100.0),
+}
+MAX_TEMP = 26.0
+MIN_TEMP = 5.0
+MIN_OTB_DENSITY = 3500.0
+
+def math_round(val: float) -> int:
+    return int(Decimal(str(val)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+def check_slump(mark: str, ok: float):
+    mark = mark.upper().replace("P", "П")
+    if mark not in SLUMP_NORMS:
+        return None, f"❌ Неизвестная марка `{mark}`. Используй П1–П5."
+    lo, hi = SLUMP_NORMS[mark]
+    if mark == "П5":
+        passed = ok >= lo
+        norm_str = "≥ 21 см"
+    else:
+        passed = lo <= ok <= hi
+        norm_str = f"{int(lo)}–{int(hi)} см"
+    icon = "✅" if passed else "❌"
+    return passed, f"{icon} Осадка конуса ({mark}): {ok:g} см (норма {norm_str})"
+
+def check_temp(t: float):
+    passed = MIN_TEMP <= t <= MAX_TEMP
+    icon = "✅" if passed else "❌"
+    return passed, f"{icon} Температура: +{t:g} °C (норма +{int(MIN_TEMP)}…+{int(MAX_TEMP)} °C)"
+
+@dp.message(Command("check"))
+@dp.message(F.text == "✅ Приёмка бетона")
+async def check_start(m: Message, state: FSMContext):
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Обычный бетон (П1–П5)", callback_data="chk_ord")],
+        [InlineKeyboardButton(text="Самоуплотняющийся (СУБ)", callback_data="chk_sub")],
+        [InlineKeyboardButton(text="Особо тяжёлый (ОТБ)", callback_data="chk_otb")],
+    ])
+    await m.answer("Выбери тип бетонной смеси:", reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("chk_"))
+async def check_choose_type(cb: CallbackQuery, state: FSMContext):
+    t = cb.data
+    if t == "chk_ord":
+        await state.set_state(CheckState.ordinary)
+        await cb.message.answer(
+            "Введи одной строкой: `Марка ОК(см) Температура(°C)`\n"
+            "Пример: `П4 18 24.5`",
+            parse_mode="Markdown"
+        )
+    elif t == "chk_sub":
+        await state.set_state(CheckState.sub)
+        await cb.message.answer(
+            "Введи одной строкой: `D1(см) D2(см) Температура(°C)`\n"
+            "Пример: `69 70 25`",
+            parse_mode="Markdown"
+        )
+    elif t == "chk_otb":
+        await state.set_state(CheckState.otb)
+        await cb.message.answer(
+            "Введи одной строкой: `Марка ОК(см) Температура(°C) Плотность(кг/м³)`\n"
+            "Пример: `П3 13 24 3620`",
+            parse_mode="Markdown"
+        )
+    await cb.answer()
+
+@dp.message(CheckState.ordinary)
+async def check_ordinary_calc(m: Message, state: FSMContext):
+    parts = m.text.replace(",", ".").split()
+    if len(parts) != 3:
+        return await m.answer("Нужно 3 значения: `Марка ОК Температура`\nПример: `П4 18 24.5`", parse_mode="Markdown")
+    try:
+        mark, ok, temp = parts[0], float(parts[1]), float(parts[2])
+    except ValueError:
+        return await m.answer("Ошибка в числах. Пример: `П4 18 24.5`", parse_mode="Markdown")
+
+    ok_pass, ok_msg = check_slump(mark, ok)
+    if ok_pass is None:
+        return await m.answer(ok_msg, parse_mode="Markdown")
+    t_pass, t_msg = check_temp(temp)
+
+    verdict = "✅ **ГОДЕН**" if (ok_pass and t_pass) else "❌ **НЕ ГОДЕН**"
+    await m.answer(f"**Обычный бетон**\n{ok_msg}\n{t_msg}\n\nИтог: {verdict}", parse_mode="Markdown", reply_markup=mkb)
+    await state.clear()
+
+@dp.message(CheckState.sub)
+async def check_sub_calc(m: Message, state: FSMContext):
+    parts = m.text.replace(",", ".").split()
+    if len(parts) != 3:
+        return await m.answer("Нужно 3 числа: `D1 D2 Температура`\nПример: `69 70 25`", parse_mode="Markdown")
+    try:
+        d1, d2, temp = float(parts[0]), float(parts[1]), float(parts[2])
+    except ValueError:
+        return await m.answer("Ошибка в числах. Пример: `69 70 25`", parse_mode="Markdown")
+
+    avg = (d1 + d2) / 2
+    avg_round = math_round(avg)
+    rk_pass = 70 <= avg_round <= 77
+    rk_icon = "✅" if rk_pass else "❌"
+    rk_msg = f"{rk_icon} Расплыв конуса: ({d1:g} + {d2:g}) / 2 = {avg:g} → **{avg_round} см** (норма 70–77 см)"
+    t_pass, t_msg = check_temp(temp)
+
+    verdict = "✅ **ГОДЕН**" if (rk_pass and t_pass) else "❌ **НЕ ГОДЕН**"
+    await m.answer(f"**СУБ**\n{rk_msg}\n{t_msg}\n\nИтог: {verdict}", parse_mode="Markdown", reply_markup=mkb)
+    await state.clear()
+
+@dp.message(CheckState.otb)
+async def check_otb_calc(m: Message, state: FSMContext):
+    parts = m.text.replace(",", ".").split()
+    if len(parts) != 4:
+        return await m.answer("Нужно 4 значения: `Марка ОК Температура Плотность`\nПример: `П3 13 24 3620`", parse_mode="Markdown")
+    try:
+        mark, ok, temp, dens = parts[0], float(parts[1]), float(parts[2]), float(parts[3])
+    except ValueError:
+        return await m.answer("Ошибка в числах. Пример: `П3 13 24 3620`", parse_mode="Markdown")
+
+    ok_pass, ok_msg = check_slump(mark, ok)
+    if ok_pass is None:
+        return await m.answer(ok_msg, parse_mode="Markdown")
+    t_pass, t_msg = check_temp(temp)
+    d_pass = dens >= MIN_OTB_DENSITY
+    d_icon = "✅" if d_pass else "❌"
+    d_msg = f"{d_icon} Плотность: {dens:g} кг/м³ (норма ≥ {int(MIN_OTB_DENSITY)} кг/м³)"
+
+    verdict = "✅ **ГОДЕН**" if (ok_pass and t_pass and d_pass) else "❌ **НЕ ГОДЕН**"
+    await m.answer(f"**Особо тяжёлый бетон (ОТБ)**\n{ok_msg}\n{t_msg}\n{d_msg}\n\nИтог: {verdict}", parse_mode="Markdown", reply_markup=mkb)
+    await state.clear()
 
 # --- КАЛЬКУЛЯТОР ---
 @dp.message(Command("calc"))
