@@ -51,6 +51,7 @@ mkb = ReplyKeyboardMarkup(
         [KeyboardButton(text="🌡 Температурный журнал")],
         [KeyboardButton(text="✅ Приёмка бетона")],
         [KeyboardButton(text="⏳ Модуль крупности"), KeyboardButton(text="🧊 Серии кубов")],
+        [KeyboardButton(text="📖 Справочник")],
     ],
     resize_keyboard=True,
 )
@@ -652,6 +653,121 @@ async def cubes_calc(m: Message, state: FSMContext):
         f"• **БС (КНТ):** {bs_per_age} (7 сут) + {bs_per_age} (28 сут) = **{bs_total} шт.**\n"
         f"• **КО ({ko_series} сер. × {ko_per_series}):** {ko_per_age} (7 сут) + {ko_per_age} (28 сут) = **{ko_total} шт.**\n\n"
         f"📦 **Итого подготовить:** **{grand_total} образцов**"
+    )
+    await m.answer(text, parse_mode="Markdown", reply_markup=mkb)
+    await state.clear()
+
+# --- КАРМАННЫЙ СПРАВОЧНИК (ОФЛАЙН-БАЗА) ---
+class RefState(StatesGroup):
+    waiting_wc = State()
+
+REF_TEXTS = {
+    "ref_alpha": (
+        "📐 **Масштабные коэффициенты α**\n\n"
+        "**Кубы (ГОСТ 10180-2012):**\n"
+        "`70×70×70 мм   → 0.85`\n"
+        "`100×100×100 мм → 0.95`\n"
+        "`150×150×150 мм → 1.00 (база)`\n"
+        "`200×200×200 мм → 1.05`\n"
+        "`300×300×300 мм → 1.10`\n\n"
+        "**Керны при h/d = 1 (ГОСТ 28570):**\n"
+        "`d 44–50 мм → 0.85`\n"
+        "`d 70–75 мм → 0.90`\n"
+        "`d 100 мм   → 0.95`\n"
+        "`d 150 мм   → 1.00`\n\n"
+        "**Поправка кернов на h/d (k₂):**\n"
+        "`h/d = 0.75 → 0.90` | `1.00 → 1.00`\n"
+        "`h/d = 1.25 → 1.06` | `1.50 → 1.11`\n"
+        "`h/d = 1.75 → 1.16` | `2.00 → 1.20`"
+    ),
+    "ref_bm": (
+        "🔄 **Классы B ↔ Марки M** *(при V = 13.5%)*\n\n"
+        "`Класс | Марка | Средн. МПа`\n"
+        "`B7.5  | M100  | 9.8`\n"
+        "`B10   | M150  | 13.1`\n"
+        "`B12.5 | M150  | 16.4`\n"
+        "`B15   | M200  | 19.6`\n"
+        "`B20   | M250  | 26.2`\n"
+        "`B22.5 | M300  | 29.5`\n"
+        "`B25   | M350  | 32.7`\n"
+        "`B30   | M400  | 39.3`\n"
+        "`B35   | M450  | 45.8`\n"
+        "`B40   | M550  | 52.4`\n"
+        "`B45   | M600  | 58.9`\n"
+        "`B50   | M700  | 65.5`\n"
+        "`B55   | M750  | 72.0`\n"
+        "`B60   | M800  | 78.6`"
+    ),
+}
+
+def get_ref_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📐 Коэффициенты α (кубы / керны)", callback_data="ref_alpha")],
+        [InlineKeyboardButton(text="🔄 Классы B ↔ Марки M", callback_data="ref_bm")],
+        [InlineKeyboardButton(text="💧 Вода для рем. смесей (В/Т)", callback_data="ref_wc")],
+    ])
+
+@dp.message(Command("ref"))
+@dp.message(F.text == "📖 Справочник")
+async def ref_start(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("📖 **Карманный справочник**\nВыбери раздел:", parse_mode="Markdown", reply_markup=get_ref_kb())
+
+@dp.callback_query(F.data.startswith("ref_"))
+async def ref_show(cb: CallbackQuery, state: FSMContext):
+    if cb.data == "ref_wc":
+        await state.set_state(RefState.waiting_wc)
+        await cb.message.answer(
+            "💧 **Расчёт воды для ремонтных смесей**\n"
+            "Введи через пробел: `Масса_смеси(кг) В/Т_или_%`\n\n"
+            "Примеры:\n"
+            "• `5 0.14` *(5 кг смеси, В/Т = 0.14)*\n"
+            "• `12.5 15%` *(12.5 кг смеси, 15% воды)*",
+            parse_mode="Markdown"
+        )
+        await cb.answer()
+        return
+
+    await state.clear()
+    text = REF_TEXTS.get(cb.data, "Раздел не найден")
+    try:
+        await cb.message.edit_text(text, parse_mode="Markdown", reply_markup=get_ref_kb())
+    except Exception:
+        pass
+    await cb.answer()
+
+@dp.message(RefState.waiting_wc)
+async def ref_wc_calc(m: Message, state: FSMContext):
+    parts = m.text.replace(",", ".").replace("%", "").split()
+    if len(parts) != 2:
+        return await m.answer("Нужно 2 числа: `Масса(кг) В/Т_или_%`\nПример: `5 0.14` или `5 14`", parse_mode="Markdown")
+    try:
+        mass_kg = float(parts[0])
+        val = float(parts[1])
+        if mass_kg <= 0 or val <= 0:
+            raise ValueError
+    except ValueError:
+        return await m.answer("Ошибка в числах. Пример: `5 0.14` или `5 14`", parse_mode="Markdown")
+
+    if val > 1:
+        wc = val / 100.0
+        pct = val
+    else:
+        wc = val
+        pct = val * 100.0
+
+    water_l = mass_kg * wc
+    water_ml = water_l * 1000.0
+    total_kg = mass_kg + water_l
+    per_25 = 25.0 * wc
+
+    text = (
+        f"💧 **Замес ремонтной смеси**\n"
+        f"Сухая смесь: **{mass_kg:g} кг**\n"
+        f"Соотношение: **В/Т = {wc:.3f}** ({pct:g}%)\n\n"
+        f"• Воды нужно: **{water_l:.2f} л** (**{water_ml:.0f} мл**)\n"
+        f"• Масса готовой смеси: **{total_kg:.2f} кг**\n"
+        f"• *(Для справки: на мешок 25 кг → {per_25:.2f} л)*"
     )
     await m.answer(text, parse_mode="Markdown", reply_markup=mkb)
     await state.clear()
