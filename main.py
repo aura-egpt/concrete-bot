@@ -50,6 +50,7 @@ mkb = ReplyKeyboardMarkup(
         [KeyboardButton(text="📊 Подсчет градуировки")],
         [KeyboardButton(text="🌡 Температурный журнал")],
         [KeyboardButton(text="✅ Приёмка бетона")],
+        [KeyboardButton(text="⏳ Модуль крупности"), KeyboardButton(text="🧊 Серии кубов")],
     ],
     resize_keyboard=True,
 )
@@ -472,6 +473,185 @@ async def check_otb_calc(m: Message, state: FSMContext):
 
     verdict = "✅ **ГОДЕН**" if (ok_pass and t_pass and d_pass) else "❌ **НЕ ГОДЕН**"
     await m.answer(f"**Особо тяжёлый бетон (ОТБ)**\n{ok_msg}\n{t_msg}\n{d_msg}\n\nИтог: {verdict}", parse_mode="Markdown", reply_markup=mkb)
+    await state.clear()
+
+# --- МОДУЛЬ КРУПНОСТИ ПЕСКА (ГОСТ 8735-88) ---
+class SandState(StatesGroup):
+    waiting_sieves = State()
+
+def get_sand_group(mk: float) -> str:
+    if mk > 3.5:
+        return "Очень крупный (> 3.5)"
+    elif mk > 3.0:
+        return "Повышенной крупности (3.0–3.5)"
+    elif mk > 2.5:
+        return "Крупный (2.5–3.0)"
+    elif mk > 2.0:
+        return "Средний (2.0–2.5)"
+    elif mk > 1.5:
+        return "Мелкий (1.5–2.0)"
+    elif mk > 1.0:
+        return "Очень мелкий (1.0–1.5)"
+    elif mk > 0.7:
+        return "Тонкий (0.7–1.0)"
+    else:
+        return "Очень тонкий (≤ 0.7)"
+
+@dp.message(Command("sand"))
+@dp.message(F.text == "⏳ Модуль крупности")
+async def sand_start(m: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(SandState.waiting_sieves)
+    await m.answer(
+        "Введи остатки на ситах в граммах через пробел:\n"
+        "`2.5  1.25  0.63  0.315  0.16` *(для навески 1000 г)*\n\n"
+        "Или добавь 6-м числом остаток на дне, если навеска отличается от 1000 г.\n"
+        "Пример: `80 140 280 310 150`",
+        parse_mode="Markdown"
+    )
+
+@dp.message(SandState.waiting_sieves)
+async def sand_calc(m: Message, state: FSMContext):
+    parts = m.text.replace(",", ".").split()
+    if len(parts) not in (5, 6):
+        return await m.answer(
+            "Нужно 5 чисел (сита `2.5 1.25 0.63 0.315 0.16`) или 6 чисел (с остатком на дне).",
+            parse_mode="Markdown"
+        )
+    try:
+        vals = [float(x) for x in parts]
+    except ValueError:
+        return await m.answer("Ошибка в числах. Пример: `80 140 280 310 150`", parse_mode="Markdown")
+
+    sieves_g = vals[:5]
+    if len(vals) == 6:
+        total_g = sum(vals)
+        pan_g = vals[5]
+    else:
+        total_g = 1000.0
+        pan_g = max(0.0, 1000.0 - sum(sieves_g))
+
+    if total_g <= 0:
+        return await m.answer("Сумма масс должна быть больше 0.")
+
+    sieve_names = ["2.5", "1.25", "0.63", "0.315", "0.16"]
+    a_part = [(g / total_g) * 100.0 for g in sieves_g]
+    a_full = []
+    acc = 0.0
+    for p in a_part:
+        acc += p
+        a_full.append(acc)
+
+    mk = sum(a_full) / 100.0
+    group = get_sand_group(mk)
+
+    lines = [
+        "**Модуль крупности песка (ГОСТ 8735-88)**",
+        f"Навеска: `{total_g:g} г` (дно: `{pan_g:g} г`)\n",
+        "`Сито  | Частн.% | Полн.%`"
+    ]
+    for name, p, fl in zip(sieve_names, a_part, a_full):
+        lines.append(f"`{name:<5} | {p:>6.1f}% | {fl:>5.1f}%`")
+    lines.append(f"\n**Mк = {mk:.2f}**")
+    lines.append(f"Группа: **{group}**")
+
+    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=130)
+    x_pos = list(range(len(sieve_names)))
+    ax.plot(x_pos, a_full, marker="o", linewidth=2.2, color="#1f77b4", label="Полные остатки (%)")
+    for x, y in zip(x_pos, a_full):
+        ax.annotate(f"{y:.1f}%", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=9)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(sieve_names)
+    ax.set_xlabel("Размер отверстий сит, мм")
+    ax.set_ylabel("Полные остатки, %")
+    ax.set_ylim(0, 108)
+    ax.set_title(f"Кривая просеивания песка (Mк = {mk:.2f})")
+    ax.grid(True, linestyle="--", alpha=0.6)
+    ax.legend(loc="lower right")
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png")
+    plt.close(fig)
+    buf.seek(0)
+
+    photo = BufferedInputFile(buf.getvalue(), filename="sand_curve.png")
+    await m.answer_photo(photo=photo, caption="\n".join(lines), parse_mode="Markdown", reply_markup=mkb)
+    await state.clear()
+
+
+# --- РАСЧЁТ КОЛИЧЕСТВА ПРОБ (СЕРИЙ КУБОВ) ---
+class CubesState(StatesGroup):
+    waiting_volume = State()
+
+# (Название формы, БС фиксировано, КО образцов в 1 серии)
+CUBE_FORMS = {
+    "cube_100": ("100×100 мм", 12, 4),
+    "cube_150": ("150×150 мм", 9, 3),
+}
+
+@dp.message(Command("cubes"))
+@dp.message(F.text == "🧊 Серии кубов")
+async def cubes_start(m: Message, state: FSMContext):
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Формы 100×100 (БС: 12, КО: 4/серия)", callback_data="cube_100")],
+        [InlineKeyboardButton(text="Формы 150×150 (БС: 9, КО: 3/серия)", callback_data="cube_150")],
+    ])
+    await m.answer("Выбери размер форм:", reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("cube_"))
+async def cubes_choose(cb: CallbackQuery, state: FSMContext):
+    form_label, bs_fixed, ko_per_series = CUBE_FORMS[cb.data]
+    await state.update_data(
+        form_label=form_label,
+        bs_fixed=bs_fixed,
+        ko_per_series=ko_per_series
+    )
+    await state.set_state(CubesState.waiting_volume)
+    await cb.message.answer(
+        f"Выбрано: **формы {form_label}**\n"
+        "Введи объём бетонирования в м³ (например, `18`):",
+        parse_mode="Markdown"
+    )
+    await cb.answer()
+
+@dp.message(CubesState.waiting_volume)
+async def cubes_calc(m: Message, state: FSMContext):
+    try:
+        vol = float(m.text.replace(",", ".").strip())
+        if vol <= 0:
+            raise ValueError
+    except ValueError:
+        return await m.answer("Введи положительное число (объём в м³), например `18`.")
+
+    data = await state.get_data()
+    form_label = data["form_label"]
+    bs_fixed = data["bs_fixed"]
+    ko_per_series = data["ko_per_series"]
+
+    if vol <= 12:
+        ko_series = 3
+        vol_range = "до 12 м³"
+    elif vol <= 24:
+        ko_series = 4
+        vol_range = "от 12 до 24 м³"
+    else:
+        ko_series = 6
+        vol_range = "свыше 24 м³"
+
+    ko_total = ko_series * ko_per_series
+    grand_total = bs_fixed + ko_total
+
+    text = (
+        f"**Расчёт образцов на заливку**\n"
+        f"Объём: **{vol:g} м³** ({vol_range})\n"
+        f"Формы: **{form_label}**\n\n"
+        f"• **БС (КНТ, 7 и 28 сут):** {bs_fixed} образцов *(фикс.)*\n"
+        f"• **КО (условия конструкции):** {ko_series} сер. × {ko_per_series} = **{ko_total} образцов**\n\n"
+        f"📦 **Итого подготовить:** **{grand_total} образцов**"
+    )
+    await m.answer(text, parse_mode="Markdown", reply_markup=mkb)
     await state.clear()
 
 # --- КАЛЬКУЛЯТОР ---
