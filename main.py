@@ -584,7 +584,7 @@ async def sand_calc(m: Message, state: FSMContext):
 class CubesState(StatesGroup):
     waiting_volume = State()
 
-# (Название формы, БС фиксировано, КО образцов в 1 серии)
+# (Название формы, БС на 1 срок, КО образцов в 1 серии на 1 срок)
 CUBE_FORMS = {
     "cube_100": ("100×100 мм", 12, 4),
     "cube_150": ("150×150 мм", 9, 3),
@@ -595,17 +595,17 @@ CUBE_FORMS = {
 async def cubes_start(m: Message, state: FSMContext):
     await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Формы 100×100 (БС: 12, КО: 4/серия)", callback_data="cube_100")],
-        [InlineKeyboardButton(text="Формы 150×150 (БС: 9, КО: 3/серия)", callback_data="cube_150")],
+        [InlineKeyboardButton(text="Формы 100×100 (БС: 12+12, КО: 4/сер.)", callback_data="cube_100")],
+        [InlineKeyboardButton(text="Формы 150×150 (БС: 9+9, КО: 3/сер.)", callback_data="cube_150")],
     ])
     await m.answer("Выбери размер форм:", reply_markup=kb)
 
 @dp.callback_query(F.data.startswith("cube_"))
 async def cubes_choose(cb: CallbackQuery, state: FSMContext):
-    form_label, bs_fixed, ko_per_series = CUBE_FORMS[cb.data]
+    form_label, bs_per_age, ko_per_series = CUBE_FORMS[cb.data]
     await state.update_data(
         form_label=form_label,
-        bs_fixed=bs_fixed,
+        bs_per_age=bs_per_age,
         ko_per_series=ko_per_series
     )
     await state.set_state(CubesState.waiting_volume)
@@ -627,7 +627,7 @@ async def cubes_calc(m: Message, state: FSMContext):
 
     data = await state.get_data()
     form_label = data["form_label"]
-    bs_fixed = data["bs_fixed"]
+    bs_per_age = data["bs_per_age"]
     ko_per_series = data["ko_per_series"]
 
     if vol <= 12:
@@ -640,15 +640,17 @@ async def cubes_calc(m: Message, state: FSMContext):
         ko_series = 6
         vol_range = "свыше 24 м³"
 
-    ko_total = ko_series * ko_per_series
-    grand_total = bs_fixed + ko_total
+    bs_total = bs_per_age * 2
+    ko_per_age = ko_series * ko_per_series
+    ko_total = ko_per_age * 2
+    grand_total = bs_total + ko_total
 
     text = (
         f"**Расчёт образцов на заливку**\n"
         f"Объём: **{vol:g} м³** ({vol_range})\n"
         f"Формы: **{form_label}**\n\n"
-        f"• **БС (КНТ, 7 и 28 сут):** {bs_fixed} образцов *(фикс.)*\n"
-        f"• **КО (условия конструкции):** {ko_series} сер. × {ko_per_series} = **{ko_total} образцов**\n\n"
+        f"• **БС (КНТ):** {bs_per_age} (7 сут) + {bs_per_age} (28 сут) = **{bs_total} шт.**\n"
+        f"• **КО ({ko_series} сер. × {ko_per_series}):** {ko_per_age} (7 сут) + {ko_per_age} (28 сут) = **{ko_total} шт.**\n\n"
         f"📦 **Итого подготовить:** **{grand_total} образцов**"
     )
     await m.answer(text, parse_mode="Markdown", reply_markup=mkb)
